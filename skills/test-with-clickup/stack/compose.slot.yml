@@ -1,0 +1,139 @@
+# One test slot. Run it through `slot.sh up`, which sets the variables below.
+#
+# Every service joins the network of `net`, so they share one localhost. Each app listens on
+# its slot port inside that localhost too, because the Next.js apps bake their API URL in at
+# build time and call it both from the browser and from the server.
+
+x-in-slot: &in-slot
+  network_mode: service:net
+  restart: unless-stopped
+
+services:
+  net:
+    image: alpine:3.20
+    command: ['sleep', 'infinity']
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:${MERCHANT_PORT}:${MERCHANT_PORT}
+      - 127.0.0.1:${CORE_API_PORT}:${CORE_API_PORT}
+      - 127.0.0.1:${LOGIZLAB_WEB_PORT}:${LOGIZLAB_WEB_PORT}
+      - 127.0.0.1:${LOGIZLAB_API_PORT}:${LOGIZLAB_API_PORT}
+      - 127.0.0.1:${MOCK_PORT}:${MOCK_PORT}
+
+  # The apps and the mock's local-only import check expect Postgres on 127.0.0.1:5432.
+  db-proxy:
+    <<: *in-slot
+    image: alpine/socat:1.8.0.3
+    command: ['TCP-LISTEN:5432,bind=127.0.0.1,fork,reuseaddr', 'TCP:host.docker.internal:${BASE_PG_PORT}']
+
+  redis:
+    <<: *in-slot
+    image: redis:7-alpine
+    command: ['redis-server', '--bind', '127.0.0.1', '--save', '']
+
+  mylogiz-migrate:
+    network_mode: service:net
+    build:
+      context: ${MYLOGIZ_DIR:-/nonexistent}
+      dockerfile: apps/core-api/Dockerfile
+      target: build
+    working_dir: /app/packages/database
+    command: ['bunx', 'drizzle-kit', 'migrate']
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/${MYLOGIZ_DB}
+    depends_on: [db-proxy]
+
+  logizlab-migrate:
+    network_mode: service:net
+    build:
+      context: ${LOGIZLAB_DIR:-/nonexistent}
+      dockerfile: apps/api/Dockerfile
+      target: build
+    working_dir: /app/packages/database
+    command: ['bunx', 'drizzle-kit', 'migrate']
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/${LOGIZLAB_DB}
+    depends_on: [db-proxy]
+
+  # Runs from the build stage, the same image as mylogiz-migrate. The runner stage only
+  # swaps node_modules for production ones and costs about 140 s and 2.6 GB per build.
+  core-api:
+    <<: *in-slot
+    build:
+      context: ${MYLOGIZ_DIR:-/nonexistent}
+      dockerfile: apps/core-api/Dockerfile
+      target: build
+    working_dir: /app
+    command: ['./apps/core-api/server']
+    env_file: ${SLOT_DIR}/core-api.env
+    environment:
+      PORT: ${CORE_API_PORT}
+      APP_URL: http://localhost:${CORE_API_PORT}
+      BETTER_AUTH_URL: http://localhost:${MERCHANT_PORT}
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/${MYLOGIZ_DB}
+      LOGIZLAB_API_URL: http://localhost:${LOGIZLAB_API_PORT}/api
+      REDIS_URL: redis://127.0.0.1:6379/0
+    depends_on: [db-proxy, redis]
+
+  merchant-app:
+    <<: *in-slot
+    build:
+      context: ${MYLOGIZ_DIR:-/nonexistent}
+      dockerfile: apps/merchant-app/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:${CORE_API_PORT}
+        NEXT_PUBLIC_APP_URL: http://localhost:${MERCHANT_PORT}
+        NEXT_PUBLIC_MASTRA_API_URL: ${MERCHANT_APP__NEXT_PUBLIC_MASTRA_API_URL:-}
+        AWS_S3_ENDPOINT: ${MERCHANT_APP__AWS_S3_ENDPOINT:-}
+        MEDUSA_AWS_S3_ENDPOINT: ${MERCHANT_APP__MEDUSA_AWS_S3_ENDPOINT:-}
+    env_file: ${SLOT_DIR}/merchant-app.env
+    environment:
+      PORT: ${MERCHANT_PORT}
+
+  logizlab-api:
+    <<: *in-slot
+    build:
+      context: ${LOGIZLAB_DIR:-/nonexistent}
+      dockerfile: apps/api/Dockerfile
+    env_file: ${SLOT_DIR}/logizlab-api.env
+    environment:
+      PORT: ${LOGIZLAB_API_PORT}
+      APP_URL: http://localhost:${LOGIZLAB_WEB_PORT}
+      BETTER_AUTH_URL: http://localhost:${LOGIZLAB_API_PORT}/api/auth
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/${LOGIZLAB_DB}
+      REDIS_URL: redis://127.0.0.1:6379/1
+      FEDEX_TRACKING_API_URL: http://127.0.0.1:${MOCK_PORT}/fedex
+      UPS_TRACKING_API_URL: http://127.0.0.1:${MOCK_PORT}/ups
+      ARAMEX_TRACKING_API_URL: http://127.0.0.1:${MOCK_PORT}/aramex
+      SF_TRACKING_API_URL: http://127.0.0.1:${MOCK_PORT}/sf
+    depends_on: [db-proxy, redis]
+
+  logizlab-web:
+    <<: *in-slot
+    build:
+      context: ${LOGIZLAB_DIR:-/nonexistent}
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:${LOGIZLAB_API_PORT}/api
+        NEXT_PUBLIC_APP_URL: http://localhost:${LOGIZLAB_WEB_PORT}
+    env_file: ${SLOT_DIR}/logizlab-web.env
+    environment:
+      PORT: ${LOGIZLAB_WEB_PORT}
+
+  # The build stage of the API image already has the repo's node_modules, which the mock
+  # needs for elysia. Its own source is mounted, so its rules (.data/) stay in the worktree.
+  mock-carriers:
+    <<: *in-slot
+    build:
+      context: ${LOGIZLAB_DIR:-/nonexistent}
+      dockerfile: apps/api/Dockerfile
+      target: build
+    working_dir: /app/tools/mock-carriers
+    command: ['bun', 'run', 'src/index.ts']
+    volumes:
+      - ${LOGIZLAB_DIR:-/nonexistent}/tools/mock-carriers:/app/tools/mock-carriers
+    environment:
+      MOCK_CARRIERS_HOST: 0.0.0.0
+      MOCK_CARRIERS_PORT: ${MOCK_PORT}
+      MOCK_IMPORT_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/${LOGIZLAB_DB}
+    depends_on: [db-proxy]
