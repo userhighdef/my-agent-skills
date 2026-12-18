@@ -4,8 +4,9 @@
 # Each profile keeps its own sign-ins between runs.
 set -euo pipefail
 
-LAB_DIR="${TWC_LAB_DIR:-/Users/zack/my-logiz-lab}"
+LAB_DIR="${TWC_LAB_DIR:-${CLAUDE_PROJECT_DIR:-$PWD}}"
 MAX_PROFILES="${TWC_MAX_PROFILES:-8}"
+OUTPUT_DIR="${TWC_OUTPUT_DIR:-$LAB_DIR/test-evidence/_playwright}"
 
 profile_path() {
   if [ "$1" = 1 ]; then echo "$LAB_DIR/.playwright-profile"; else echo "$LAB_DIR/.playwright-profile-$1"; fi
@@ -34,7 +35,7 @@ claim() {
 
 playwright_mcp() {
   exec npx @playwright/mcp@0.0.82 --caps=devtools --viewport-size 1600x900 \
-    --output-dir "$LAB_DIR/test-evidence/_playwright" "$@"
+    --output-dir "$OUTPUT_DIR" "$@"
 }
 
 for n in $(seq 1 "$MAX_PROFILES"); do
