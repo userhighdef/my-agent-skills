@@ -38,6 +38,13 @@ playwright_mcp() {
     --output-dir "$OUTPUT_DIR" "$@"
 }
 
+# Extra servers for parallel lanes use --isolated: no profile claim, so every session
+# gets its own browser context without taking a profile from the shared pool.
+if [ "${1:-}" = "--isolated" ]; then
+  shift
+  playwright_mcp --isolated "$@"
+fi
+
 for n in $(seq 1 "$MAX_PROFILES"); do
   profile="$(profile_path "$n")"
   if claim "$profile"; then

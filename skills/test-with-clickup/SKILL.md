@@ -8,7 +8,7 @@ description: Manually test a PR or branch against its ClickUp card, through the 
 - Resolve tool names against the active session. Read an installed skill's `SKILL.md` when the provider has no skill-invocation tool; `AskUserQuestion` means the available user-input tool or a chat question.
 - Use the configured local `clickup` MCP server first. If its tools are absent, report that the local server needs enabling or reloading in this session.
 - For session titles, use T3's `t3_thread_update` with `action: "rename"` and `title` when available; otherwise use the Claude desktop title tool described below, or skip if neither exists.
-- In T3, use `preview_status` and `preview_open` before browser cases, then the available `preview_*` tools for interaction, screenshots and recordings. Use Playwright only when T3 preview is unavailable; capture the evidence each case needs with the tools actually exposed and mark missing required evidence as blocked. Background Bash operations mean the active provider's process/session tools.
+- In T3, use `preview_status` and `preview_open` before browser cases, then the available `preview_*` tools for interaction, screenshots and recordings. Use Playwright only when T3 preview is unavailable; capture the evidence each case needs with the tools actually exposed and mark missing required evidence as blocked. Parallel browser lanes use the Playwright MCP servers only; when T3 preview is the only browser, run cases sequentially. Background Bash operations mean the active provider's process/session tools.
 - Skill names below use the installed unprefixed names. The separate bug-review pass in `review-with-clickup` uses Claude's built-in review when available; otherwise inspect the same fixed diff for correctness bugs and report those separately from the Standards and Spec passes.
 
 # Manual test against a ClickUp card
@@ -52,24 +52,37 @@ describes. Also keep the PR `headRefName`, `headRefOid`, `body` and `author`.
 
 ## Prerequisites
 
-Browser cases use the Playwright MCP (`mcp__playwright__browser_*`). It records real video
-with action overlays and saves screenshots, network requests and traces to files. If
-its tools are missing, give the user this command, and run only the API cases until they
-add it and restart the session:
+Browser cases use the Playwright MCP (`mcp__playwright__browser_*`, or the matching server
+namespace). It records real video with action overlays and saves screenshots, network
+requests and traces to files. One Playwright MCP server has one browser context, one
+current tab, one video recorder and one trace, so parallel browser lanes need one server
+per lane. Configure `playwright` plus `playwright2` through `playwright6` (up to 6
+parallel lanes); if their tools are missing, give the user these commands and run only the
+API cases until they add them and reload or restart the session:
 
 ```bash
 claude mcp add --scope user playwright -- /Users/zack/.agents/skills/test-with-clickup/pw-mcp.sh
+for n in 2 3 4 5 6; do
+  claude mcp add --scope user "playwright$n" -- /Users/zack/.agents/skills/test-with-clickup/pw-mcp.sh --isolated
+done
 ```
 
-`pw-mcp.sh` starts `@playwright/mcp@0.0.82` with `--caps=devtools` (video and tracing tools),
-`--viewport-size 1600x900` (every video and screenshot has the same size), and a browser
-profile that no other session is using. Chromium locks a profile to one process, so
-sessions that share one profile cannot open a browser. Each profile keeps its sign-ins
-across runs; when all profiles are taken, the session gets a temporary profile that forgets
-its sign-ins when the session ends. Profile paths and limits are in `CONTEXT.md` →
-Workspace layout. The profiles hold live session cookies, so they sit outside
-`test-evidence/` and are never uploaded. Always pass absolute paths as `filename`: relative
-names resolve against the workspace root, not the evidence folder.
+In OpenCode, add the same servers under `mcp.servers` (see `CONTEXT.md` → Workspace
+layout). `pw-mcp.sh` starts `@playwright/mcp@0.0.82` with `--caps=devtools` (video and
+tracing tools), `--viewport-size 1600x900` (every video and screenshot has the same size),
+and a browser profile that no other session is using. Chromium locks a profile to one
+process, so sessions that share one profile cannot open a browser. Each profile keeps its
+sign-ins across runs; when all profiles are taken, the session gets a temporary profile
+that forgets its sign-ins when the session ends. The extra servers use `--isolated`: they
+do not claim a profile and get a fresh browser context each session, so parallel lanes do
+not use up the profile pool. Profile paths and limits are in `CONTEXT.md` → Workspace
+layout. The profiles hold live session cookies, so they sit outside `test-evidence/` and
+are never uploaded. Always pass absolute paths as `filename`: relative names resolve
+against the workspace root, not the evidence folder.
+
+If only `playwright` is available, run every case sequentially. `pw-cleanup.py` stops this
+workspace's Playwright MCP servers and Chromium processes and releases profile claims; run
+it in Step 8.
 
 API cases use `evidence.py` in this skill's folder. It runs one HTTP call, writes the
 request and the response (status, headers, body, time) to a file, and redacts secrets.
@@ -87,7 +100,8 @@ Before any work, ask one `AskUserQuestion`:
 - `dev` or `UAT`.
 
 Never test on prod, even if asked. Remember the answer. "Local" in the rest of this skill
-means both `local-docker` and `local-host`.
+means both `local-docker` and `local-host`. Parallel browser lanes are for local only; on
+`dev` or `UAT` run cases sequentially.
 
 Do not ask about ClickUp or the PR here. That question comes in Step 7, after the user has
 seen the report.
@@ -196,10 +210,10 @@ Workspace layout):
 - AC1: <one testable statement> (source: card description / subtask <ID> / comment by <name> / grilling)
 
 ## Test cases
-| ID | Test | AC | Channel | Precondition and data | Steps | Expected result |
-|---|---|---|---|---|---|---|
-| TC1 | Carrier is locked in bulk edit | AC1 | browser | merchant 001000028, 1 draft order | 1. Open /orders 2. Click Bulk edit | Carrier column shows a disabled dropdown |
-| TC2 | API rejects a carrier change | AC1 | API | same merchant | POST /api/v1/... body {...} | 400, message "..." |
+| ID | Test | AC | Channel | Parallel group | Precondition and data | Steps | Expected result |
+|---|---|---|---|---|---|---|---|
+| TC1 | Carrier is locked in bulk edit | AC1 | browser | A | merchant 001000028, 1 draft order | 1. Open /orders 2. Click Bulk edit | Carrier column shows a disabled dropdown |
+| TC2 | API rejects a carrier change | AC1 | API | B | same merchant | POST /api/v1/... body {...} | 400, message "..." |
 
 ## Out of scope
 - ...
@@ -211,6 +225,25 @@ Workspace layout):
 `Test` is the case title: what the case checks, in a few words, written so a reader who has
 not seen the card understands it.
 
+`Parallel group` is a lane letter (`A` through `F`) or `serial`. Cases in the same group
+run one after another in table order; different groups run at the same time; `serial` cases
+run alone after every group finishes. Use at most one group per available Playwright MCP
+server (default 6: `A`–`F`).
+
+- Put cases in the same group when they touch the same mutable data or state (merchant, org,
+  record IDs, settings, carrier route, account permissions), when one depends on another's
+  result, or when both use a shared external service with limits (for example creating
+  shipments through WeFast UAT).
+- Cases that change app-wide state (feature flags, stopping a service, editing a route) are
+  `serial`.
+- Balance groups by estimated work, not by TC number: validation-only cases are light;
+  cases with calculate/compare, dialogs, multiple screenshots or forced failures are
+  medium or heavy. Spread heavy cases across groups so no group has many more steps than
+  the others. Read-only cases that touch no shared mutable state can go in different groups
+  to balance the work. Keep dependent cases in order inside their group.
+- On dev or UAT, with T3 preview, or when only one Playwright server is available, still
+  record the groups but Step 5 runs sequentially in table order.
+
 Show the path and the test case table. This is the plan for the next step.
 
 The AC list stays between you and the user; Step 7 never posts it. Test case titles and
@@ -221,6 +254,38 @@ steps end up in video chapters and in the posted report, so they must not name a
 On dev or UAT, or on local with a shared DB host from Step 2, ask before each case that
 creates, changes or deletes a record. On local with a local DB, go ahead.
 
+**Parallel lanes.** Use lanes only when all of these hold: the environment is `local-docker`
+or `local-host`, the spec has cases in at least two non-`serial` groups, at least two
+Playwright MCP servers are available (`playwright`, `playwright2`, ...), and the session
+has a subagent tool. Otherwise run every case sequentially in spec order with the procedure
+below.
+
+When running lanes:
+
+1. Write `<run>/lane-<group>-brief.md` for each non-empty group: copy its rows from `spec.md`
+   (ID, Test, AC, Channel, Precondition and data, Steps, Expected result), the environment
+   URLs, the account, and any case-specific setup note from `spec.md` Decisions. Then spawn
+   one subagent per non-empty group at the same time, in one message or tool turn. Give each
+   subagent: its group letter, assigned TC IDs, `<run>`, brief path, environment, and its
+   Playwright server name: group `A` → `playwright`, `B` → `playwright2`, ..., `F` →
+   `playwright6`. If the harness has lane agents that allow only that server's tools (in
+   OpenCode: `pw-lane-1` through `pw-lane-6`), use them; otherwise use the general subagent
+   and tell it to use only its assigned server. Tell it to read
+   `/Users/zack/.agents/skills/test-with-clickup/references/lane-worker.md`, its lane brief,
+   and the workspace `CONTEXT.md` once. Tell it to start recording the first case
+   immediately after sign-in and the viewport check, and not to explore the app outside a
+   case recording. Lane workers run their cases one after another and write
+   `<run>/lane-<group>.md`.
+2. Wait for every lane subagent to finish. Do not use any Playwright server while lanes
+   run. If a lane finishes without its result file, or a case has no result row, mark its
+   unfinished cases `⚠️ blocked`.
+3. After all lanes finish, run `serial` cases one by one in spec order with the procedure
+   below, using the default `playwright` server.
+4. In Step 6, merge the lane result rows and serial results in spec order.
+
+Each lane worker writes only its own evidence files, `.auth/lane-<group>.json`, and
+`trace/lane-<group>/`, so lanes do not overwrite each other's files.
+
 **Sign-in.** On local (`local-host` and `local-docker`), sign in yourself with the local test
 account in `CONTEXT.md` → Local test accounts. Open the app with `browser_navigate`; on a
 login page, fill the email and password from that table and submit. Never type the password
@@ -228,22 +293,23 @@ into commands, chat, saved logs, reports or comments. On dev or UAT, never type 
 a token: ask the user to sign in in the Playwright browser window and to reply when done. The
 profile from `--user-data-dir` keeps the session for later runs. When a later API case needs
 the same session, save it with `browser_storage_state` to
-`<run>/.auth/storage-state.json` and pass that file to `evidence.py --storage-state`. Never
-show, upload or copy this file. Do not save a login request as case evidence; if a network
-log includes one, redact it before publishing.
+`<run>/.auth/storage-state.json` (lane workers use `<run>/.auth/lane-<group>.json`) and pass
+that file to `evidence.py --storage-state`. Never show, upload or copy this file. Do not save
+a login request as case evidence; if a network log includes one, redact it before publishing.
 
-**Browser case.** Before the first case, check the viewport with `browser_evaluate` and
-`() => [innerWidth, innerHeight]`. If it is not `[1600, 900]`, the MCP is running without
-`--viewport-size 1600x900`. Give the user the command from Prerequisites (after
-`claude mcp remove playwright -s user`) and ask them to restart the session. If they want to
-go on anyway, use the measured size, rounded down to even numbers, as the video `size` below.
+**Browser case.** Before the first browser case of a lane or of the main/serial phase, check
+the viewport with `browser_evaluate` and `() => [innerWidth, innerHeight]`. If it is not
+`[1600, 900]`, the MCP is running without `--viewport-size 1600x900`. Give the user the
+command from Prerequisites (after `claude mcp remove playwright -s user`) and ask them to
+restart the session. If they want to go on anyway, use the measured size, rounded down to
+even numbers, as the video `size` below.
 
 For each case:
 
 1. `browser_start_video` with `filename: <run>/<TC>.webm` and
-   `size: {width: 1600, height: 900}`. In the first case only, call `browser_start_tracing`
-   right after it, never before. Then `browser_video_show_actions`, then
-   `browser_video_chapter` with the case ID and its title. Call these one at a time, not in
+   `size: {width: 1600, height: 900}`. In the first browser case of this lane or phase only,
+   call `browser_start_tracing` right after it, never before. Then `browser_video_show_actions`,
+   then `browser_video_chapter` with the case ID and its title. Call these one at a time, not in
    parallel: a parallel start and stop can race and lose the video.
    Video and trace share one screencast per page, and the first one to start sets its frame
    size. A trace started first fixes it at 800x450, so the page fills only the top-left
@@ -251,8 +317,8 @@ For each case:
    does not match the viewport leaves grey bars. A tab opened during a case starts video and
    trace at the same time, so its `<TC>-1.webm` may still come out quarter size. Check it.
 2. Do the steps. Use `browser_snapshot` to find elements.
-3. `browser_take_screenshot` with `filename: <run>/<TC>-<NN>-<what it shows>.png` at each
-   point the expected result checks. Always take one of the final state.
+3. `browser_take_screenshot` with `filename: <run>/<TC>-<NN>-<what it shows>.png` and
+   `scale: "css"` at each point the expected result checks. Always take one of the final state.
 4. `browser_network_requests` with `filter` set to the API path and
    `filename: <run>/<TC>-network.txt`. For each call that matters,
    `browser_network_request` with `filename: <run>/<TC>-req-<n>.txt`.
@@ -260,8 +326,10 @@ For each case:
 6. `browser_stop_video`.
 7. Run `python3 ~/.agents/skills/test-with-clickup/evidence.py redact <run>/<TC>-network.txt <run>/<TC>-req-*.txt <run>/<TC>-console.txt`.
 
-After the last browser case, `browser_stop_tracing`, and move the trace files it reports
-into `<run>/trace/`. A trace holds unredacted cookies and headers. It stays on this machine.
+After the last browser case of a lane or phase, call `browser_stop_tracing`, move the trace
+files it reports into `<run>/trace/lane-<group>/` (lane worker) or `<run>/trace/main/` (main
+agent), then call `browser_close` on that server. A trace holds unredacted cookies and
+headers. It stays on this machine.
 
 **API case.**
 
@@ -310,6 +378,9 @@ Link every evidence file with a path relative to the report.
 3. **Test cases** — `ID | Test | AC | Channel | Expected result | Result | Actual result | Evidence`.
    Copy `Test` and the expected result from `spec.md`, so a reader sees what each case
    checks. Keep these column names in English: `evidence.py html` finds the columns by name.
+   If lanes ran, merge the rows from `<run>/lane-<group>.md` with the serial results in spec
+   order; do not add the lane column to the report table. For a re-test or benchmark, include
+   the lane start/end times from the lane files in a timing section of the report.
 4. **Bugs found** — for each failed case: steps to reproduce, expected, actual, evidence.
 5. **Not tested** — blocked and not-run cases and why, and anything left out of scope.
 
@@ -373,8 +444,8 @@ again.
 
 **ClickUp comment.** Upload each evidence file with `clickup_upload_attachment`, `file_path`
 set to the file and `task_id` set to the raw task ID. Upload the videos, the screenshots and
-the redacted `.txt` logs. Never upload `trace/`, `.auth/`, the server logs, `spec.md`,
-`report.md` or `report.html`. Then post `publish.md` as one comment with `clickup_create_task_comment`. If an upload fails, say which file
+the redacted `.txt` logs. Never upload `trace/`, `.auth/`, `lane-*.md`, the server logs,
+`spec.md`, `report.md` or `report.html`. Then post `publish.md` as one comment with `clickup_create_task_comment`. If an upload fails, say which file
 and why, and leave it out of the comment.
 
 **PR comment.** `gh` cannot attach files to a comment. Post the report with
@@ -383,7 +454,19 @@ to the ClickUp card for the videos and screenshots.
 
 ## Step 8 — Clean up
 
-Clean up as `CONTEXT.md` → Cleanup describes: on `local-host`, stop the servers this run
+First stop the browser processes and release the browser profiles used by this run:
+
+```bash
+python3 ~/.agents/skills/test-with-clickup/pw-cleanup.py
+```
+
+It kills the Playwright MCP server processes and Chromium processes for this workspace and
+removes their `.playwright-profile*.claim` files. After this, Playwright tools are
+unavailable in this session until it is reloaded or restarted. If another test session in
+the same workspace uses the same harness, its browser shares these servers; wait until that
+session finishes before running cleanup.
+
+Then clean up as `CONTEXT.md` → Cleanup describes: on `local-host`, stop the servers this run
 started; on `local-docker`, save each app's logs and run `slot.sh down <n>`, stopping only
 the slot this run claimed, and offer `slot.sh prune` if Docker is short of disk. Restore any
 temporary slot DB change made for `FlashExpressA`. The worktree `.env` change for
